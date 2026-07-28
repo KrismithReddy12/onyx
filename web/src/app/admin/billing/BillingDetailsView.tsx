@@ -32,7 +32,6 @@ import {
   resetStripeConnection,
   updateSeatCount,
   claimLicense,
-  refreshLicenseCache,
 } from "@/lib/billing/svc";
 import { formatDateShort } from "@/lib/dateUtils";
 import { humanReadableFormatShort } from "@opal/time";
@@ -168,6 +167,8 @@ function SubscriptionCard({
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [isEndingTrial, setIsEndingTrial] = useState(false);
   const [endTrialError, setEndTrialError] = useState<string | null>(null);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const settings = useSettings();
   const tier = settings.tier;
@@ -185,6 +186,8 @@ function SubscriptionCard({
     (license?.expires_at && new Date(license.expires_at) < new Date());
   const isExpired = isExpiredFromBilling || isExpiredFromLicense;
   const isCanceling = billing?.cancel_at_period_end;
+  // Each handler clears both, so at most one of these is ever set.
+  const actionError = syncError ?? endTrialError;
 
   let subtitle: string;
   if (isExpired) {
@@ -222,9 +225,26 @@ function SubscriptionCard({
     }
   };
 
+  const handleSyncLicense = async () => {
+    setIsSyncing(true);
+    setSyncError(null);
+    setEndTrialError(null);
+    try {
+      await claimLicense();
+      await onRefresh?.();
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Failed to sync license"
+      );
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   const handleEndTrial = async () => {
     setIsEndingTrial(true);
     setEndTrialError(null);
+    setSyncError(null);
     try {
       await endTrial();
       await onRefresh?.();
@@ -323,6 +343,18 @@ function SubscriptionCard({
                   {isEndingTrial ? "Upgrading..." : "Upgrade now"}
                 </OpalButton>
               )}
+              {/* Cloud has no local license to pull. Self-hosted refreshes
+                  itself only inside LICENSE_RECLAIM_WINDOW, so a change made
+                  earlier in the period needs a manual pull. */}
+              {!NEXT_PUBLIC_CLOUD_ENABLED && (
+                <OpalButton
+                  disabled={isSyncing}
+                  prominence="secondary"
+                  onClick={handleSyncLicense}
+                >
+                  {isSyncing ? "Syncing..." : "Sync License"}
+                </OpalButton>
+              )}
               <OpalButton
                 prominence={isTrialing ? "secondary" : "primary"}
                 onClick={handleManagePlan}
@@ -332,9 +364,9 @@ function SubscriptionCard({
               </OpalButton>
             </Section>
           )}
-          {endTrialError && (
+          {actionError && (
             <Text secondaryBody className="text-status-error-04">
-              {endTrialError}
+              {actionError}
             </Text>
           )}
           {/* TODO(@raunakab): migrate to opal Button once className/iconClassName is resolved */}
@@ -414,8 +446,6 @@ function SeatsCard({
         // Wait for control plane to process the subscription update before claiming
         await new Promise((resolve) => setTimeout(resolve, 1500));
         await claimLicense();
-        // Force refresh the Redis cache from the database
-        await refreshLicenseCache();
       }
       await onRefresh?.();
       setIsEditing(false);

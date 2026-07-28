@@ -17,21 +17,21 @@ from sqlalchemy.orm import Session
 from ee.onyx.configs.app_configs import CLOUD_DATA_PLANE_URL
 from ee.onyx.db.license import delete_license as db_delete_license
 from ee.onyx.db.license import (
-    get_license,
     get_license_metadata,
     invalidate_license_cache,
     refresh_license_cache,
-    update_license_cache,
-    upsert_license,
 )
 from ee.onyx.server.license.models import (
     LicenseResponse,
-    LicenseSource,
     LicenseStatusResponse,
     LicenseUploadResponse,
     SeatUsageResponse,
 )
-from ee.onyx.utils.license import verify_license_signature
+from ee.onyx.utils.license import (
+    license_from_control_plane_response,
+    reclaim_license_from_control_plane,
+    verify_and_store_license,
+)
 from onyx.auth.permissions import require_permission
 from onyx.auth.users import User
 from onyx.db.engine.sql_engine import get_session
@@ -50,14 +50,18 @@ _PEM_BEGIN = "-----BEGIN ONYX LICENSE-----"
 _PEM_END = "-----END ONYX LICENSE-----"
 
 
-def _strip_pem_delimiters(content: str) -> str:
-    """Strip PEM-style delimiters from license content if present."""
+def _normalize_license_file(content: str) -> str:
+    """Reduce a .lic file to the bare base64 blob.
+
+    The blob is later sent as a Bearer token, so an embedded newline from the
+    wrapped file would be rejected as an invalid header value. The stored blob is later
+    sent as a Bearer token, and a header value carrying the wrapped file's
+    newlines is rejected before the request leaves the process.
+    """
     content = content.strip()
     if content.startswith(_PEM_BEGIN) and content.endswith(_PEM_END):
-        # Remove first and last lines (the delimiters)
-        lines = content.split("\n")
-        return "\n".join(lines[1:-1]).strip()
-    return content
+        content = content[len(_PEM_BEGIN) : -len(_PEM_END)]
+    return "".join(content.split())
 
 
 @router.get("")
@@ -113,22 +117,11 @@ async def claim_license(
     _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> LicenseResponse:
-    """
-    Claim a license from the control plane (self-hosted only).
+    """Claim a license from the control plane (self-hosted only).
 
-    Two modes:
-    1. With session_id: After Stripe checkout, exchange session_id for license
-    2. Without session_id: Re-claim using existing license for auth
-
-    Use without session_id after:
-    - Updating seats via the billing API
-    - Returning from the Stripe customer portal
-    - Any operation that regenerates the license on control plane
-    Claim a license from the control plane (self-hosted only).
-
-    Two modes:
-    1. With session_id: After Stripe checkout, exchange session_id for license
-    2. Without session_id: Re-claim using existing license for auth
+    With a session_id, exchanges a completed Stripe checkout for a license.
+    Without one, re-claims using the stored license for auth, which picks up
+    whatever the control plane regenerated after a seat or plan change.
     """
     if MULTI_TENANT:
         raise OnyxError(
@@ -138,58 +131,23 @@ async def claim_license(
 
     try:
         if session_id:
-            # Claim license after checkout using session_id
-            url = f"{CLOUD_DATA_PLANE_URL}/proxy/claim-license"
             response = requests.post(
-                url,
+                f"{CLOUD_DATA_PLANE_URL}/proxy/claim-license",
                 json={"session_id": session_id},
                 headers={"Content-Type": "application/json"},
                 timeout=30,
             )
+            response.raise_for_status()
+            payload = verify_and_store_license(
+                db_session, license_from_control_plane_response(response)
+            )
         else:
-            # Re-claim using existing license for auth
-            metadata = get_license_metadata(db_session)
-            if not metadata or not metadata.tenant_id:
+            payload = reclaim_license_from_control_plane(db_session)
+            if payload is None:
                 raise OnyxError(
                     OnyxErrorCode.VALIDATION_ERROR,
                     "No license found. Provide session_id after checkout.",
                 )
-
-            license_row = get_license(db_session)
-            if not license_row or not license_row.license_data:
-                raise OnyxError(
-                    OnyxErrorCode.VALIDATION_ERROR,
-                    "No license found in database",
-                )
-
-            url = f"{CLOUD_DATA_PLANE_URL}/proxy/license/{metadata.tenant_id}"
-            response = requests.get(
-                url,
-                headers={
-                    "Authorization": f"Bearer {license_row.license_data}",
-                    "Content-Type": "application/json",
-                },
-                timeout=30,
-            )
-
-        response.raise_for_status()
-
-        data = response.json()
-        license_data = data.get("license")
-
-        if not license_data:
-            raise OnyxError(OnyxErrorCode.NOT_FOUND, "No license in response")
-
-        # Verify signature before persisting
-        payload = verify_license_signature(license_data)
-
-        # Store in DB
-        upsert_license(db_session, license_data)
-
-        try:
-            update_license_cache(payload, source=LicenseSource.AUTO_FETCH)
-        except Exception as cache_error:
-            logger.warning("Failed to update license cache: %s", cache_error)
 
         logger.info(
             "License claimed: seats=%s, expires=%s",
@@ -237,28 +195,16 @@ async def upload_license(
 
     try:
         content = await license_file.read()
-        license_data = content.decode("utf-8").strip()
-        # Strip PEM-style delimiters if present (used in .lic file format)
-        license_data = _strip_pem_delimiters(license_data)
-        # Remove any stray whitespace/newlines from user input
-        license_data = license_data.strip()
+        license_data = _normalize_license_file(content.decode("utf-8"))
     except UnicodeDecodeError:
         raise OnyxError(OnyxErrorCode.INVALID_INPUT, "Invalid license file format")
 
-    # Verify cryptographic signature - this is the only validation needed
-    # The license's tenant_id identifies the customer in control plane, not locally
+    # The signature is the only validation needed. The license's tenant_id identifies
+    # the customer in the control plane, not locally.
     try:
-        payload = verify_license_signature(license_data)
+        payload = verify_and_store_license(db_session, license_data)
     except ValueError as e:
         raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e))
-
-    # Persist to DB and update cache
-    upsert_license(db_session, license_data)
-
-    try:
-        update_license_cache(payload, source=LicenseSource.MANUAL_UPLOAD)
-    except Exception as cache_error:
-        logger.warning("Failed to update license cache: %s", cache_error)
 
     return LicenseUploadResponse(
         success=True,

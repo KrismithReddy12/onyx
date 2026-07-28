@@ -14,11 +14,12 @@ Auth levels by endpoint:
 - /create-checkout-session: No auth (new customer) or expired license OK (renewal)
 - /claim-license: Session ID based (one-time after Stripe payment)
 - /create-customer-portal-session: Expired license OK (need portal to fix payment)
-- /billing-information: Valid license required
-- /license/{tenant_id}: Valid license required
+- /billing-information: Valid signature required, expired OK within STALE_LICENSE_AUTH_GRACE
+- /license/{tenant_id}: Valid signature required, expired OK within STALE_LICENSE_AUTH_GRACE, path tenant_id must match license tenant_id
 - /seats/update: Valid license required
 """
 
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import httpx
@@ -35,6 +36,10 @@ from onyx.configs.app_configs import CONTROL_PLANE_API_BASE_URL
 from onyx.redis.redis_pool import get_redis_client
 from onyx.redis.tenant_redis_client import TenantRedisClient
 from onyx.utils.logger import setup_logger
+
+# How long past expiry a signed license still authenticates renewal
+# endpoints. Bounds an old copy's life as a bearer credential.
+STALE_LICENSE_AUTH_GRACE = timedelta(days=90)
 
 BILLING_INFO_CACHE_KEY = "proxy:billing-information:v1"
 BILLING_INFO_CACHE_TTL_SEC = 300
@@ -90,6 +95,11 @@ def _extract_license_from_header(
     return authorization.split(" ", 1)[1]
 
 
+def _is_within_stale_license_grace(payload: LicensePayload) -> bool:
+    age = datetime.now(timezone.utc) - payload.expires_at
+    return age <= STALE_LICENSE_AUTH_GRACE
+
+
 def verify_license_auth(
     license_data: str,
     allow_expired: bool = False,
@@ -104,7 +114,8 @@ def verify_license_auth(
         LicensePayload if valid
 
     Raises:
-        HTTPException: If license is invalid or expired (when not allowed)
+        HTTPException: invalid signature, expired (unless allowed), or
+            expired past STALE_LICENSE_AUTH_GRACE.
     """
     _check_license_enforcement_enabled()
 
@@ -113,7 +124,14 @@ def verify_license_auth(
     except ValueError as e:
         raise HTTPException(status_code=401, detail=f"Invalid license: {e}")
 
-    if not allow_expired and not is_license_valid(payload):
+    if allow_expired:
+        # No revocation exists, so an old copy must age out as a credential.
+        if not _is_within_stale_license_grace(payload):
+            raise HTTPException(
+                status_code=401,
+                detail="License expired too long ago to be used for renewal",
+            )
+    elif not is_license_valid(payload):
         raise HTTPException(status_code=401, detail="License has expired")
 
     return payload
@@ -135,9 +153,9 @@ async def get_license_payload(
 async def get_license_payload_allow_expired(
     authorization: str | None = Header(None, alias="Authorization"),
 ) -> LicensePayload:
-    """Dependency: Require license with valid signature, expired OK.
+    """Dependency: signature must verify, expiry allowed within STALE_LICENSE_AUTH_GRACE.
 
-    Used for endpoints needed to fix payment issues (portal, renewal checkout).
+    A lapsed instance still has to reach the endpoints that get it un-lapsed.
     """
     license_data = _extract_license_from_header(authorization, required=True)
     # license_data is guaranteed non-None when required=True
@@ -359,11 +377,12 @@ class BillingInformationResponse(BaseModel):
 
 @router.get("/billing-information")
 async def proxy_billing_information(
-    license_payload: LicensePayload = Depends(get_license_payload),
+    license_payload: LicensePayload = Depends(get_license_payload_allow_expired),
 ) -> BillingInformationResponse:
     """Proxy billing information request to control plane.
 
-    Auth: Valid (non-expired) license required.
+    Auth: Valid signature required, expired OK. A lapsed instance still needs
+    subscription state to know whether a renewal already happened.
 
     Caches the response in Redis per tenant for BILLING_INFO_CACHE_TTL_SEC.
     The frontend polls this endpoint on a tight loop, but Stripe-backed
@@ -430,13 +449,9 @@ class LicenseFetchResponse(BaseModel):
 @router.get("/license/{tenant_id}")
 async def proxy_license_fetch(
     tenant_id: str,
-    license_payload: LicensePayload = Depends(get_license_payload),
+    license_payload: LicensePayload = Depends(get_license_payload_allow_expired),
 ) -> LicenseFetchResponse:
-    """Proxy license fetch to control plane.
-
-    Auth: Valid license required.
-    The tenant_id in path must match the authenticated tenant.
-    """
+    """Proxy license fetch to control plane."""
     # tenant_id is a required field in LicensePayload (Pydantic validates this),
     # but we check explicitly for defense in depth
     if not license_payload.tenant_id:
