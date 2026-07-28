@@ -295,7 +295,7 @@ def test_unknown_model_renders_explicit_fallback_with_input_budget() -> None:
     ] == {
         "context": 32_000,
         "input": 32_000,
-        "output": 32_000,
+        "output": 3_200,
     }
 
 

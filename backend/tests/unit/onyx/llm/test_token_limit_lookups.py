@@ -150,11 +150,14 @@ class TestGetLlmMaxOutputTokens:
         )
 
     def test_model_not_found_returns_fallback(self) -> None:
-        assert get_llm_max_output_tokens(
+        output_tokens = get_llm_max_output_tokens(
             model_map={},
             model_name="nonexistent",
             model_provider="openai",
-        ) == int(GEN_AI_MODEL_FALLBACK_MAX_TOKENS)
+        )
+
+        assert output_tokens == GEN_AI_MODEL_FALLBACK_MAX_TOKENS // 10
+        assert output_tokens < GEN_AI_MODEL_FALLBACK_MAX_TOKENS
 
     def test_none_max_output_tokens_falls_through(self) -> None:
         # Regression — same None-in-model_cost shape as litellm 1.83.0 produces.
@@ -177,11 +180,14 @@ class TestGetLlmMaxOutputTokens:
                 "max_tokens": None,
             }
         }
-        assert get_llm_max_output_tokens(
-            model_map=model_map,
-            model_name="gpt-oss:20b-cloud",
-            model_provider="ollama_chat",
-        ) == int(GEN_AI_MODEL_FALLBACK_MAX_TOKENS)
+        assert (
+            get_llm_max_output_tokens(
+                model_map=model_map,
+                model_name="gpt-oss:20b-cloud",
+                model_provider="ollama_chat",
+            )
+            == GEN_AI_MODEL_FALLBACK_MAX_TOKENS // 10
+        )
 
 
 class TestGetMaxInputTokens:

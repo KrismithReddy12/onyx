@@ -34,6 +34,7 @@ _TWELVE_LABS_PEGASUS_MODEL_NAMES = [
     "twelvelabs/us.twelvelabs.pegasus-1-2-v1",
 ]
 _TWELVE_LABS_PEGASUS_OUTPUT_TOKENS = max(512, GEN_AI_MODEL_FALLBACK_MAX_TOKENS // 4)
+_DEFAULT_LLM_OUTPUT_TOKENS = max(1, GEN_AI_MODEL_FALLBACK_MAX_TOKENS // 10)
 CUSTOM_LITELLM_MODEL_OVERRIDES: dict[str, dict[str, Any]] = {
     model_name: {
         "max_input_tokens": GEN_AI_MODEL_FALLBACK_MAX_TOKENS,
@@ -183,7 +184,7 @@ def get_llm_max_output_tokens(
     model_provider: str,
 ) -> int:
     """Best effort attempt to get the max output tokens for the LLM."""
-    default_output_tokens = int(GEN_AI_MODEL_FALLBACK_MAX_TOKENS)
+    default_output_tokens = _DEFAULT_LLM_OUTPUT_TOKENS
 
     model_obj = find_model_obj(model_map, model_provider, model_name)
 
